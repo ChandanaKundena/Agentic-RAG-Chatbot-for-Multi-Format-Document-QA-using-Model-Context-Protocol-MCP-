@@ -1,49 +1,64 @@
 """
-SIMPLIFIED WORKING RAG CHATBOT WITH MCP
-Proper PDF Search | Automatic Wikipedia Fallback
+Agentic RAG Chatbot with Model Context Protocol (MCP)
+Supports: PDF, PPTX, CSV, DOCX, TXT, Markdown, XLSX
 """
 
 import streamlit as st
-import os
-import json
-import uuid
 import hashlib
-from datetime import datetime
-from dataclasses import dataclass, asdict
-from typing import List, Dict, Any
-from enum import Enum
-import time
-from io import BytesIO
 import sqlite3
-import re
+import time
+import os
+import uuid
+import io
+from datetime import datetime
+from typing import List, Dict, Any
+from dataclasses import dataclass
 
-# Document parsers
-import fitz
-from docx import Document
-import pandas as pd
-from pptx import Presentation
+# Try to import optional libraries with fallbacks
+try:
+    import PyPDF2
+    HAS_PDF = True
+except ImportError:
+    HAS_PDF = False
 
-# For Wikipedia fallback
-import requests
+try:
+    import docx
+    HAS_DOCX = True
+except ImportError:
+    HAS_DOCX = False
+
+try:
+    from pptx import Presentation
+    HAS_PPTX = True
+except ImportError:
+    HAS_PPTX = False
+
+try:
+    import pandas as pd
+    HAS_EXCEL = True
+except ImportError:
+    HAS_EXCEL = False
+
 
 # ============================================================================
-# MCP PROTOCOL DEFINITIONS
+# MCP PROTOCOL IMPLEMENTATION
 # ============================================================================
 
-class MCPMessageType(Enum):
-    INGEST_RESPONSE = "INGEST_RESPONSE"
-    RETRIEVAL_RESULT = "RETRIEVAL_RESULT"
+class MCPMessageType:
+    DOCUMENT_UPLOAD = "DOCUMENT_UPLOAD"
+    PROCESS_REQUEST = "PROCESS_REQUEST"
+    EMBEDDING_REQUEST = "EMBEDDING_REQUEST"
+    RETRIEVAL_REQUEST = "RETRIEVAL_REQUEST"
+    CONTEXT_RESPONSE = "CONTEXT_RESPONSE"
     LLM_RESPONSE = "LLM_RESPONSE"
-    COORDINATOR_COMMAND = "COORDINATOR_COMMAND"
-    WIKIPEDIA_FALLBACK = "WIKIPEDIA_FALLBACK"
     ERROR = "ERROR"
 
 
 @dataclass
 class MCPMessage:
-    type: str
     sender: str
     receiver: str
+    type: str
     trace_id: str
     payload: Dict[str, Any]
     timestamp: str = None
@@ -51,18 +66,12 @@ class MCPMessage:
     def __post_init__(self):
         if not self.timestamp:
             self.timestamp = datetime.now().isoformat()
-    
-    @classmethod
-    def create(cls, msg_type: MCPMessageType, sender: str, receiver: str, payload: Dict):
-        return cls(type=msg_type.value, sender=sender, receiver=receiver, 
-                   trace_id=str(uuid.uuid4())[:6], payload=payload)
 
 
 class MCPMessageBus:
     def __init__(self):
-        self.subscribers = {}
-        self.message_history = []
-        self.results = {}
+        self.subscribers: Dict[str, List[callable]] = {}
+        self.message_history: List[MCPMessage] = []
     
     def subscribe(self, agent_name: str, callback):
         if agent_name not in self.subscribers:
@@ -77,40 +86,200 @@ class MCPMessageBus:
                     callback(message)
                 except Exception as e:
                     print(f"Error: {e}")
-
-
-class BaseAgent:
-    def __init__(self, name: str, message_bus: MCPMessageBus):
-        self.name = name
-        self.message_bus = message_bus
-        self.message_bus.subscribe(name, self.handle_message)
     
-    def send_message(self, receiver: str, msg_type: MCPMessageType, payload: Dict):
-        message = MCPMessage.create(msg_type, self.name, receiver, payload)
-        self.message_bus.publish(message)
-        return message
-    
-    def handle_message(self, message: MCPMessage):
-        raise NotImplementedError
+    def get_history(self):
+        return self.message_history[-20:]
 
 
-def init_agents():
-    bus = MCPMessageBus()
-    return {'bus': bus}
+message_bus = MCPMessageBus()
+
+
+def create_mcp_message(sender: str, receiver: str, msg_type: str, payload: Dict) -> MCPMessage:
+    return MCPMessage(
+        sender=sender,
+        receiver=receiver,
+        type=msg_type,
+        trace_id=str(uuid.uuid4())[:8],
+        payload=payload
+    )
 
 
 # ============================================================================
-# WIKIPEDIA SEARCH - RELIABLE
+# MULTI-FORMAT DOCUMENT PARSER
 # ============================================================================
 
-def get_wikipedia_answer(query: str) -> str:
-    """Get answer from Wikipedia"""
+class DocumentParser:
+    """Parses PDF, PPTX, CSV, DOCX, TXT, Markdown, Excel"""
+    
+    def parse(self, file_bytes: bytes, filename: str) -> str:
+        ext = filename.split('.')[-1].lower()
+        
+        if ext == 'pdf':
+            return self._parse_pdf(file_bytes)
+        elif ext == 'docx':
+            return self._parse_docx(file_bytes)
+        elif ext == 'pptx':
+            return self._parse_pptx(file_bytes)
+        elif ext == 'csv':
+            return self._parse_csv(file_bytes)
+        elif ext in ['xlsx', 'xls']:
+            return self._parse_excel(file_bytes)
+        elif ext in ['txt', 'md', 'markdown']:
+            return self._parse_text(file_bytes)
+        else:
+            return f"[Unsupported format: {ext}]\nFilename: {filename}\nSize: {len(file_bytes)} bytes"
+    
+    def _parse_pdf(self, file_bytes: bytes) -> str:
+        if not HAS_PDF:
+            return "[PDF parsing requires: pip install PyPDF2]"
+        try:
+            pdf_reader = PyPDF2.PdfReader(io.BytesIO(file_bytes))
+            text = ""
+            for page in pdf_reader.pages:
+                extracted = page.extract_text()
+                if extracted:
+                    text += extracted + "\n"
+            return text if text.strip() else "[PDF has no extractable text]"
+        except Exception as e:
+            return f"[PDF parse error: {str(e)}]"
+    
+    def _parse_docx(self, file_bytes: bytes) -> str:
+        if not HAS_DOCX:
+            return "[DOCX parsing requires: pip install python-docx]"
+        try:
+            doc = docx.Document(io.BytesIO(file_bytes))
+            text = "\n".join([p.text for p in doc.paragraphs if p.text.strip()])
+            return text if text else "[DOCX has no text content]"
+        except Exception as e:
+            return f"[DOCX parse error: {str(e)}]"
+    
+    def _parse_pptx(self, file_bytes: bytes) -> str:
+        if not HAS_PPTX:
+            return "[PPTX parsing requires: pip install python-pptx]"
+        try:
+            prs = Presentation(io.BytesIO(file_bytes))
+            text = []
+            for slide in prs.slides:
+                for shape in slide.shapes:
+                    if hasattr(shape, "text") and shape.text.strip():
+                        text.append(shape.text)
+            return "\n".join(text) if text else "[PPTX has no text content]"
+        except Exception as e:
+            return f"[PPTX parse error: {str(e)}]"
+    
+    def _parse_csv(self, file_bytes: bytes) -> str:
+        try:
+            content = file_bytes.decode('utf-8')
+            lines = content.split('\n')
+            return "\n".join(lines[:100])  # First 100 lines
+        except Exception as e:
+            return f"[CSV parse error: {str(e)}]"
+    
+    def _parse_excel(self, file_bytes: bytes) -> str:
+        if not HAS_EXCEL:
+            return "[Excel parsing requires: pip install pandas openpyxl]"
+        try:
+            df = pd.read_excel(io.BytesIO(file_bytes))
+            return df.to_string()
+        except Exception as e:
+            return f"[Excel parse error: {str(e)}]"
+    
+    def _parse_text(self, file_bytes: bytes) -> str:
+        try:
+            return file_bytes.decode('utf-8')
+        except:
+            try:
+                return file_bytes.decode('latin-1')
+            except:
+                return "[Text file decode error]"
+    
+    def chunk_text(self, text: str, chunk_size: int = 1000) -> List[str]:
+        """Split text into chunks for retrieval"""
+        if not text:
+            return []
+        words = text.split()
+        chunks = []
+        for i in range(0, len(words), chunk_size):
+            chunk = " ".join(words[i:i+chunk_size])
+            if chunk.strip():
+                chunks.append(chunk)
+        return chunks
+
+
+# ============================================================================
+# SIMPLE VECTOR STORE (no external dependencies)
+# ============================================================================
+
+class VectorStore:
+    def __init__(self):
+        self.documents = []  # List of dicts with name, chunks
+    
+    def add_document(self, name: str, chunks: List[str]):
+        self.documents.append({
+            "name": name,
+            "chunks": chunks,
+            "timestamp": datetime.now().isoformat()
+        })
+    
+    def search(self, query: str, top_k: int = 5) -> List[Dict]:
+        """Keyword-based search (works without embeddings)"""
+        query_words = set(query.lower().split())
+        # Remove common stop words
+        stop_words = {'what', 'is', 'are', 'the', 'a', 'an', 'and', 'of', 'to', 
+                      'in', 'for', 'on', 'with', 'by', 'be', 'this', 'that', 'was', 'were'}
+        query_words = {w for w in query_words if w not in stop_words and len(w) > 2}
+        
+        if not query_words:
+            return []
+        
+        results = []
+        for doc in self.documents:
+            for idx, chunk in enumerate(doc["chunks"]):
+                chunk_lower = chunk.lower()
+                score = 0
+                for word in query_words:
+                    if word in chunk_lower:
+                        score += 1
+                # Exact phrase bonus
+                if query.lower() in chunk_lower:
+                    score += 5
+                
+                if score > 0:
+                    results.append({
+                        "text": chunk,
+                        "source": doc["name"],
+                        "score": min(score / (len(query_words) + 1), 1.0),
+                        "chunk_idx": idx
+                    })
+        
+        results.sort(key=lambda x: x["score"], reverse=True)
+        return results[:top_k]
+    
+    def get_stats(self):
+        total_chunks = sum(len(d["chunks"]) for d in self.documents)
+        return {
+            "document_count": len(self.documents),
+            "chunk_count": total_chunks,
+            "documents": [d["name"] for d in self.documents]
+        }
+    
+    def clear(self):
+        self.documents = []
+
+
+# ============================================================================
+# WIKIPEDIA FALLBACK
+# ============================================================================
+
+def search_wikipedia(query: str) -> tuple:
+    """Search Wikipedia for answers (fallback when not in documents)"""
     try:
+        import requests
         # Clean query
-        clean_query = query.lower()
-        for prefix in ['what is', 'explain', 'define', 'meaning of', 'tell me about']:
-            if clean_query.startswith(prefix):
-                clean_query = clean_query.replace(prefix, '').strip()
+        clean = query.lower()
+        for prefix in ['what is ', 'explain ', 'define ', 'tell me about ', 'what are ']:
+            if clean.startswith(prefix):
+                clean = clean.replace(prefix, '').strip()
         
         # Search Wikipedia
         search_url = "https://en.wikipedia.org/w/api.php"
@@ -118,204 +287,337 @@ def get_wikipedia_answer(query: str) -> str:
             'action': 'query',
             'format': 'json',
             'list': 'search',
-            'srsearch': clean_query,
+            'srsearch': clean,
             'srlimit': 1
         }
-        headers = {'User-Agent': 'Mozilla/5.0'}
+        headers = {'User-Agent': 'Mozilla/5.0 (compatible; RAGBot/1.0)'}
         
         response = requests.get(search_url, params=params, headers=headers, timeout=5)
         if response.status_code == 200:
             data = response.json()
             if data.get('query', {}).get('search'):
-                page_title = data['query']['search'][0]['title']
+                title = data['query']['search'][0]['title']
                 
-                # Get page content
-                extract_params = {
-                    'action': 'query',
-                    'format': 'json',
-                    'prop': 'extracts',
-                    'exintro': True,
-                    'explaintext': True,
-                    'exchars': 800,
-                    'titles': page_title
-                }
-                extract_response = requests.get(search_url, params=extract_params, headers=headers, timeout=5)
-                if extract_response.status_code == 200:
-                    extract_data = extract_response.json()
-                    pages = extract_data.get('query', {}).get('pages', {})
-                    for page_id, page_info in pages.items():
-                        if 'extract' in page_info and page_info['extract']:
-                            return page_info['extract'], page_title
+                # Get summary
+                summary_url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{title.replace(' ', '_')}"
+                summary_resp = requests.get(summary_url, headers=headers, timeout=5)
+                if summary_resp.status_code == 200:
+                    summary_data = summary_resp.json()
+                    extract = summary_data.get('extract', '')
+                    if extract:
+                        return extract, title
         return None, None
-    except Exception as e:
-        print(f"Wikipedia error: {e}")
+    except Exception:
         return None, None
 
 
 # ============================================================================
-# PDF PROCESSING
+# AGENTS (Ingestion, Retrieval, LLMResponse)
 # ============================================================================
 
-def process_pdf(file_bytes, filename):
-    try:
-        doc = fitz.open(stream=file_bytes, filetype="pdf")
-        all_text = []
-        
-        for page_num in range(len(doc)):
-            text = doc.load_page(page_num).get_text()
-            if text.strip():
-                all_text.append({
-                    'text': text.strip(),
-                    'page': page_num + 1
-                })
-        
-        doc.close()
-        return True, len(all_text), all_text
-    except Exception as e:
-        return False, 0, []
-
-
-# ============================================================================
-# SMART PDF SEARCH
-# ============================================================================
-
-def find_relevant_content(query: str, pdf_texts: List[Dict]) -> tuple:
-    """Find relevant content in PDF"""
-    query_lower = query.lower()
-    query_words = set(query_lower.split())
+class BaseAgent:
+    def __init__(self, name: str):
+        self.name = name
+        message_bus.subscribe(name, self.handle)
     
-    # Remove common stop words
-    stop_words = {'what', 'is', 'are', 'the', 'a', 'an', 'and', 'of', 'to', 'in', 'for', 'on', 'with', 'by'}
-    query_words = {w for w in query_words if w not in stop_words and len(w) > 2}
+    def send(self, receiver: str, msg_type: str, payload: Dict):
+        msg = create_mcp_message(self.name, receiver, msg_type, payload)
+        message_bus.publish(msg)
     
-    if not query_words:
-        return None, 0, None
-    
-    best_match = None
-    best_score = 0
-    best_page = None
-    
-    for item in pdf_texts:
-        text = item['text']
-        text_lower = text.lower()
-        page = item['page']
-        
-        # Check if query words appear in text
-        matched_words = 0
-        for word in query_words:
-            if word in text_lower:
-                matched_words += 1
-        
-        # Calculate score
-        if query_words:
-            score = (matched_words / len(query_words)) * 100
-            
-            # Bonus for exact phrase match
-            if query_lower in text_lower:
-                score += 30
-            
-            # Bonus if text is from relevant sections (introduction, chapter about the topic)
-            if 'machine learning' in text_lower and 'machine learning' in query_lower:
-                score += 40
-            
-            if score > best_score and score > 30:  # Only consider if >30% match
-                best_score = score
-                best_match = text
-                best_page = page
-    
-    return best_match, best_score, best_page
+    def handle(self, message: MCPMessage):
+        pass
 
 
-# ============================================================================
-# DATABASE
-# ============================================================================
-
-class DatabaseManager:
+class IngestionAgent(BaseAgent):
     def __init__(self):
-        self.init_database()
+        super().__init__("IngestionAgent")
+        self.parser = DocumentParser()
     
-    def init_database(self):
-        conn = sqlite3.connect('users.db')
-        cursor = conn.cursor()
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT UNIQUE NOT NULL,
-                password TEXT NOT NULL,
-                full_name TEXT NOT NULL,
-                email TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )
-        ''')
+    def handle(self, message: MCPMessage):
+        if message.type == MCPMessageType.DOCUMENT_UPLOAD:
+            files = message.payload.get("files", [])
+            processed = []
+            
+            for f in files:
+                filename = f.get("name", "unknown")
+                file_bytes = f.get("bytes", b"")
+                
+                # Parse document
+                text = self.parser.parse(file_bytes, filename)
+                chunks = self.parser.chunk_text(text)
+                
+                processed.append({
+                    "filename": filename,
+                    "chunks": chunks,
+                    "char_count": len(text)
+                })
+            
+            # Send to RetrievalAgent
+            self.send("RetrievalAgent", MCPMessageType.EMBEDDING_REQUEST, {
+                "documents": processed
+            })
+
+
+class RetrievalAgent(BaseAgent):
+    def __init__(self):
+        super().__init__("RetrievalAgent")
+        self.store = VectorStore()
+    
+    def handle(self, message: MCPMessage):
+        if message.type == MCPMessageType.EMBEDDING_REQUEST:
+            docs = message.payload.get("documents", [])
+            for doc in docs:
+                self.store.add_document(doc["filename"], doc["chunks"])
+            
+            self.send("LLMResponseAgent", MCPMessageType.PROCESS_REQUEST, {
+                "success": True,
+                "stats": self.store.get_stats()
+            })
+        
+        elif message.type == MCPMessageType.RETRIEVAL_REQUEST:
+            query = message.payload.get("query", "")
+            results = self.store.search(query, top_k=5)
+            
+            self.send("LLMResponseAgent", MCPMessageType.CONTEXT_RESPONSE, {
+                "query": query,
+                "chunks": results,
+                "has_results": len(results) > 0
+            })
+    
+    def get_stats(self):
+        return self.store.get_stats()
+    
+    def has_documents(self):
+        return len(self.store.documents) > 0
+
+
+class LLMResponseAgent(BaseAgent):
+    def __init__(self):
+        super().__init__("LLMResponseAgent")
+    
+    def handle(self, message: MCPMessage):
+        if message.type == MCPMessageType.CONTEXT_RESPONSE:
+            query = message.payload.get("query", "")
+            chunks = message.payload.get("chunks", [])
+            has_results = message.payload.get("has_results", False)
+            
+            if has_results and chunks:
+                # Answer from documents
+                answer = "**📄 Answer from your documents:**\n\n"
+                sources = []
+                for i, chunk in enumerate(chunks[:3]):
+                    answer += f"{chunk['text'][:500]}\n\n"
+                    if len(chunk['text']) > 500:
+                        answer += "...\n\n"
+                    sources.append({
+                        "source": chunk['source'],
+                        "score": chunk['score'],
+                        "excerpt": chunk['text'][:200]
+                    })
+                source_type = "documents"
+            else:
+                # Fallback to Wikipedia
+                wiki_text, wiki_title = search_wikipedia(query)
+                if wiki_text:
+                    answer = f"**🌐 Wikipedia Fallback**\n\n*This information was not found in your documents.*\n\n{wiki_text[:800]}"
+                    sources = [{"source": "Wikipedia", "title": wiki_title}]
+                    source_type = "wikipedia"
+                else:
+                    answer = f"❌ **No Answer Found**\n\nI couldn't find information about '{query}' in your documents or Wikipedia.\n\n💡 Try asking about topics from your uploaded files."
+                    sources = []
+                    source_type = "none"
+            
+            self.send("UI", MCPMessageType.LLM_RESPONSE, {
+                "query": query,
+                "answer": answer,
+                "source_type": source_type,
+                "sources": sources
+            })
+
+
+# ============================================================================
+# COORDINATOR
+# ============================================================================
+
+class Coordinator:
+    def __init__(self):
+        self.ingestion = IngestionAgent()
+        self.retrieval = RetrievalAgent()
+        self.llm = LLMResponseAgent()
+        self.last_response = None
+        
+        # UI response handler
+        def ui_handler(msg):
+            if msg.type == MCPMessageType.LLM_RESPONSE:
+                self.last_response = msg.payload
+        message_bus.subscribe("UI", ui_handler)
+    
+    def process_documents(self, files: List[Dict]) -> Dict:
+        self.last_response = None
+        msg = create_mcp_message("Coordinator", "IngestionAgent", 
+                                  MCPMessageType.DOCUMENT_UPLOAD, {"files": files})
+        message_bus.publish(msg)
+        
+        # Wait for processing
+        timeout = 30
+        start = time.time()
+        while self.last_response is None and time.time() - start < timeout:
+            time.sleep(0.1)
+        
+        if self.last_response:
+            return self.last_response
+        return {"success": True}
+    
+    def ask(self, query: str) -> Dict:
+        self.last_response = None
+        msg = create_mcp_message("Coordinator", "RetrievalAgent",
+                                  MCPMessageType.RETRIEVAL_REQUEST, {"query": query})
+        message_bus.publish(msg)
+        
+        # Wait for response
+        timeout = 15
+        start = time.time()
+        while self.last_response is None and time.time() - start < timeout:
+            time.sleep(0.1)
+        
+        if self.last_response:
+            return self.last_response
+        return {"answer": "No response", "source_type": "error"}
+    
+    def get_stats(self):
+        return self.retrieval.get_stats()
+    
+    def has_documents(self):
+        return self.retrieval.has_documents()
+
+
+# ============================================================================
+# DATABASE (User Authentication)
+# ============================================================================
+
+DB_PATH = "users.db"
+
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            password TEXT NOT NULL,
+            full_name TEXT NOT NULL,
+            email TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
+def hash_password(pw: str) -> str:
+    return hashlib.sha256(pw.encode()).hexdigest()
+
+
+def register_user(username: str, password: str, full_name: str, email: str):
+    if len(username) < 3:
+        return False, "Username must be at least 3 characters"
+    if len(password) < 6:
+        return False, "Password must be at least 6 characters"
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute(
+            "INSERT INTO users (username, password, full_name, email, created_at) VALUES (?,?,?,?,?)",
+            (username, hash_password(password), full_name, email, datetime.now().isoformat())
+        )
         conn.commit()
         conn.close()
-    
-    def register(self, username, password, full_name, email):
-        if len(username) < 3:
-            return False, "Username must be at least 3 characters"
-        if len(password) < 6:
-            return False, "Password must be at least 6 characters"
-        
-        try:
-            conn = sqlite3.connect('users.db')
-            cursor = conn.cursor()
-            hashed = hashlib.sha256(password.encode()).hexdigest()
-            cursor.execute('''
-                INSERT INTO users (username, password, full_name, email, created_at)
-                VALUES (?, ?, ?, ?, ?)
-            ''', (username, hashed, full_name, email, datetime.now().isoformat()))
-            conn.commit()
-            conn.close()
-            return True, "Registration successful!"
-        except:
-            return False, "Username already exists!"
-    
-    def login(self, username, password):
-        try:
-            conn = sqlite3.connect('users.db')
-            cursor = conn.cursor()
-            hashed = hashlib.sha256(password.encode()).hexdigest()
-            cursor.execute('''
-                SELECT username, full_name FROM users 
-                WHERE username = ? AND password = ?
-            ''', (username, hashed))
-            user = cursor.fetchone()
-            conn.close()
-            if user:
-                return True, {"username": user[0], "full_name": user[1]}
-            return False, "Invalid credentials!"
-        except:
-            return False, "Login error"
+        return True, "Registration successful!"
+    except sqlite3.IntegrityError:
+        return False, "Username already exists"
+
+
+def login_user(username: str, password: str):
+    conn = sqlite3.connect(DB_PATH)
+    row = conn.execute(
+        "SELECT username, full_name FROM users WHERE username=? AND password=?",
+        (username, hash_password(password))
+    ).fetchone()
+    conn.close()
+    if row:
+        return True, {"username": row[0], "full_name": row[1]}
+    return False, "Invalid credentials"
 
 
 # ============================================================================
-# UI
+# STREAMLIT UI
 # ============================================================================
 
-def initialize_session_state():
-    """Initialize all session state variables"""
-    if 'authenticated' not in st.session_state:
+st.set_page_config(page_title="Agentic RAG Chatbot", page_icon="🤖", layout="wide")
+
+# Custom CSS
+st.markdown("""
+<style>
+    .main-header {
+        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+        padding: 1.5rem;
+        border-radius: 12px;
+        margin-bottom: 1rem;
+        text-align: center;
+    }
+    .message-trace {
+        font-family: monospace;
+        font-size: 0.7rem;
+        color: #888;
+        padding: 0.2rem;
+    }
+    .source-doc {
+        background: rgba(99,102,241,0.1);
+        border-left: 3px solid #6366f1;
+        padding: 0.5rem;
+        margin: 0.5rem 0;
+        font-size: 0.8rem;
+    }
+    .source-wiki {
+        background: rgba(245,158,11,0.1);
+        border-left: 3px solid #f59e0b;
+        padding: 0.5rem;
+        margin: 0.5rem 0;
+        font-size: 0.8rem;
+    }
+</style>
+""", unsafe_allow_html=True)
+
+
+def init_session():
+    if "authenticated" not in st.session_state:
         st.session_state.authenticated = False
-    if 'current_user' not in st.session_state:
-        st.session_state.current_user = None
-    if 'user_name' not in st.session_state:
-        st.session_state.user_name = None
-    if 'db' not in st.session_state:
-        st.session_state.db = DatabaseManager()
-    if 'chat_history' not in st.session_state:
+    if "user_name" not in st.session_state:
+        st.session_state.user_name = ""
+    if "chat_history" not in st.session_state:
         st.session_state.chat_history = []
-    if 'pdf_texts' not in st.session_state:
-        st.session_state.pdf_texts = []
-    if 'has_pdf' not in st.session_state:
-        st.session_state.has_pdf = False
-    if 'pdf_filename' not in st.session_state:
-        st.session_state.pdf_filename = None
+    if "coordinator" not in st.session_state:
+        st.session_state.coordinator = None
+    if "docs_loaded" not in st.session_state:
+        st.session_state.docs_loaded = False
 
 
-def show_login():
-    st.title("🤖 Agentic RAG Chatbot with MCP")
+def get_coordinator():
+    if st.session_state.coordinator is None:
+        with st.spinner("🤖 Initializing agents..."):
+            st.session_state.coordinator = Coordinator()
+    return st.session_state.coordinator
+
+
+def login_page():
+    st.markdown("""
+    <div class="main-header">
+        <h1>🤖 Agentic RAG Chatbot</h1>
+        <p>Multi-format Document Q&A | Model Context Protocol</p>
+        <p style="font-size:0.8rem">PDF · PPTX · CSV · DOCX · TXT · Markdown · Excel</p>
+    </div>
+    """, unsafe_allow_html=True)
     
-    col1, col2, col3 = st.columns([1, 2, 1])
+    col1, col2, col3 = st.columns([1, 1.5, 1])
     with col2:
         tab1, tab2 = st.tabs(["🔐 Login", "📝 Register"])
         
@@ -324,10 +626,9 @@ def show_login():
                 username = st.text_input("Username")
                 password = st.text_input("Password", type="password")
                 if st.form_submit_button("Login", use_container_width=True):
-                    success, result = st.session_state.db.login(username, password)
-                    if success:
+                    ok, result = login_user(username, password)
+                    if ok:
                         st.session_state.authenticated = True
-                        st.session_state.current_user = result["username"]
                         st.session_state.user_name = result["full_name"]
                         st.rerun()
                     else:
@@ -336,164 +637,138 @@ def show_login():
         with tab2:
             with st.form("register"):
                 username = st.text_input("Username")
-                password = st.text_input("Password", type="password")
-                confirm = st.text_input("Confirm Password", type="password")
                 fullname = st.text_input("Full Name")
                 email = st.text_input("Email")
-                
+                password = st.text_input("Password", type="password")
+                confirm = st.text_input("Confirm Password", type="password")
                 if st.form_submit_button("Register", use_container_width=True):
                     if password != confirm:
                         st.error("Passwords don't match")
-                    elif len(password) < 6:
-                        st.error("Password must be 6+ characters")
                     else:
-                        success, msg = st.session_state.db.register(username, password, fullname, email)
-                        if success:
+                        ok, msg = register_user(username, password, fullname, email)
+                        if ok:
                             st.success(msg + " Please login!")
                         else:
                             st.error(msg)
 
 
-def show_main():
-    initialize_session_state()
+def main_page():
+    coordinator = get_coordinator()
     
-    st.title("🤖 Agentic RAG Chatbot with MCP")
-    st.markdown(f"### Welcome, {st.session_state.user_name}! 👋")
+    # Header
+    st.markdown(f"""
+    <div class="main-header">
+        <h1>🤖 Agentic RAG Chatbot</h1>
+        <p>Welcome, {st.session_state.user_name}! 👋</p>
+    </div>
+    """, unsafe_allow_html=True)
     
-    st.markdown("---")
-    
-    # File Upload
-    st.markdown("## 📤 Upload PDF")
-    
-    uploaded_file = st.file_uploader("Choose a PDF file", type=['pdf'])
-    
-    if uploaded_file:
-        col1, col2 = st.columns([3, 1])
-        with col1:
-            st.success(f"✅ Selected: {uploaded_file.name}")
-        with col2:
-            if st.button("📖 Process PDF", type="primary", use_container_width=True):
-                with st.spinner(f"Processing {uploaded_file.name}..."):
-                    success, pages, texts = process_pdf(uploaded_file.getvalue(), uploaded_file.name)
-                    
-                    if success:
-                        st.session_state.pdf_texts = texts
-                        st.session_state.has_pdf = True
-                        st.session_state.pdf_filename = uploaded_file.name
-                        st.success(f"✅ Success! {pages} pages extracted")
-                        st.balloons()
-                        time.sleep(1)
-                        st.rerun()
-                    else:
-                        st.error("❌ Failed to process PDF")
-    
-    if st.session_state.has_pdf:
-        st.success(f"📚 **Active PDF:** {st.session_state.pdf_filename}")
+    # Stats
+    stats = coordinator.get_stats() if st.session_state.docs_loaded else {"document_count": 0, "chunk_count": 0}
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("📄 Documents", stats.get("document_count", 0))
+    col2.metric("📦 Chunks", stats.get("chunk_count", 0))
+    col3.metric("💬 Questions", len(st.session_state.chat_history))
+    col4.metric("⚡ Status", "✅ Ready" if st.session_state.docs_loaded else "📤 Upload")
     
     st.markdown("---")
     
-    # Chat Interface
-    st.markdown("## 💬 Ask Questions")
+    # Two columns
+    left, right = st.columns([1, 1.5], gap="large")
     
-    # Display chat history
-    for chat in st.session_state.chat_history:
-        st.chat_message("user").write(chat['question'])
-        with st.chat_message("assistant"):
-            st.markdown(chat['answer'])
-    
-    # Chat input
-    prompt = st.chat_input("Ask your question...")
-    
-    if prompt:
-        st.chat_message("user").write(prompt)
+    # LEFT: File Upload
+    with left:
+        st.markdown("### 📤 Upload Documents")
+        st.caption("Supported: PDF, PPTX, CSV, DOCX, TXT, MD, XLSX")
         
-        if not st.session_state.has_pdf:
+        uploaded = st.file_uploader(
+            "Choose files",
+            type=['pdf', 'pptx', 'csv', 'docx', 'txt', 'md', 'xlsx', 'xls'],
+            accept_multiple_files=True,
+            label_visibility="collapsed"
+        )
+        
+        if uploaded:
+            st.info(f"📁 {len(uploaded)} file(s) selected")
+            
+            if st.button("⚡ Process & Index", type="primary", use_container_width=True):
+                files_payload = []
+                for f in uploaded:
+                    f.seek(0)
+                    files_payload.append({
+                        "name": f.name,
+                        "bytes": f.read()
+                    })
+                
+                with st.spinner("📖 Parsing documents..."):
+                    coordinator.process_documents(files_payload)
+                    st.session_state.docs_loaded = True
+                    st.success(f"✅ {len(uploaded)} document(s) indexed!")
+                    time.sleep(1)
+                    st.rerun()
+        
+        # Show MCP messages
+        with st.expander("📡 MCP Message Trace", expanded=False):
+            messages = message_bus.get_history()
+            for msg in messages[-8:]:
+                st.markdown(f"""
+                <div class="message-trace">
+                [{msg.type[:12]}] <b>{msg.sender}</b> → <b>{msg.receiver}</b><br>
+                trace: {msg.trace_id}
+                </div>
+                <hr>
+                """, unsafe_allow_html=True)
+    
+    # RIGHT: Chat
+    with right:
+        st.markdown("### 💬 Ask Questions")
+        
+        # Chat history
+        for chat in st.session_state.chat_history:
+            st.chat_message("user").write(chat["question"])
             with st.chat_message("assistant"):
-                st.warning("⚠️ Please upload a PDF first!")
+                st.markdown(chat["answer"])
+                if chat.get("source") == "wikipedia":
+                    st.info("🌐 Wikipedia (not in your documents)")
+                elif chat.get("source") == "documents":
+                    st.success("📄 From your documents")
+        
+        # Input
+        if not st.session_state.docs_loaded:
+            st.warning("⚠️ Please upload documents first!")
         else:
-            with st.spinner("Searching..."):
-                start = time.time()
+            prompt = st.chat_input("Ask about your documents...")
+            if prompt:
+                st.chat_message("user").write(prompt)
+                with st.chat_message("assistant"):
+                    with st.spinner("🔍 Searching..."):
+                        result = coordinator.ask(prompt)
+                        st.markdown(result.get("answer", "No response"))
+                        if result.get("source_type") == "wikipedia":
+                            st.info("🌐 Wikipedia (not in your documents)")
+                        elif result.get("source_type") == "documents":
+                            st.success("📄 From your documents")
                 
-                # Search in PDF
-                match_text, score, page = find_relevant_content(prompt, st.session_state.pdf_texts)
-                
-                elapsed = time.time() - start
-                
-                # If good match found in PDF (>60% score)
-                if match_text and score > 60:
-                    # Found in PDF
-                    answer = f"**✅ Found in your PDF:**\n\n"
-                    answer += f"📄 **File:** {st.session_state.pdf_filename}\n"
-                    answer += f"📑 **Page:** {page}\n"
-                    answer += f"📊 **Relevance:** {score:.0f}%\n\n"
-                    answer += f"{match_text[:600]}"
-                    if len(match_text) > 600:
-                        answer += "..."
-                    source_type = "pdf"
-                else:
-                    # Not found in PDF - use Wikipedia
-                    wiki_text, wiki_title = get_wikipedia_answer(prompt)
-                    
-                    if wiki_text:
-                        answer = f"**🌐 Answer from Wikipedia**\n\n"
-                        answer += f"{wiki_text}\n\n"
-                        answer += f"---\n📌 **Note:** This information was not found in your PDF. Wikipedia was used as a fallback."
-                        source_type = "wikipedia"
-                    else:
-                        answer = f"❌ **No Answer Found**\n\n"
-                        answer += f"I couldn't find information about '{prompt}' in your PDF or Wikipedia.\n\n"
-                        answer += f"💡 **Try asking about topics from your PDF:**\n"
-                        answer += f"- model evaluation\n"
-                        answer += f"- cross validation\n"
-                        answer += f"- data preprocessing"
-                        source_type = "none"
-            
-            with st.chat_message("assistant"):
-                st.markdown(answer)
-                if source_type == 'wikipedia':
-                    st.info("🌐 Source: Wikipedia (Not in your PDF)")
-                elif source_type == 'pdf':
-                    st.success(f"📄 Source: Your PDF (Page {page})")
-                st.caption(f"⚡ Time: {elapsed:.2f}s")
-            
-            st.session_state.chat_history.append({
-                'question': prompt,
-                'answer': answer,
-                'source': source_type
-            })
-            st.rerun()
-    
-    # Sidebar
-    with st.sidebar:
-        st.markdown("## 🏛️ MCP Message Example")
-        st.code('''
-{
-  "type": "RETRIEVAL_RESULT",
-  "sender": "RetrievalAgent",
-  "receiver": "LLMResponseAgent",
-  "trace_id": "abc123",
-  "payload": {
-    "query": "What is machine learning?",
-    "results": [...]
-  }
-}
-        ''')
-        
-        st.markdown("---")
-        if st.button("🗑️ Clear Chat", use_container_width=True):
-            st.session_state.chat_history = []
-            st.rerun()
+                st.session_state.chat_history.append({
+                    "question": prompt,
+                    "answer": result.get("answer", ""),
+                    "source": result.get("source_type", "none")
+                })
+                st.rerun()
 
+
+# ============================================================================
+# MAIN
+# ============================================================================
 
 def main():
-    st.set_page_config(page_title="RAG Chatbot", page_icon="🤖", layout="wide")
-    
-    initialize_session_state()
+    init_db()
+    init_session()
     
     if not st.session_state.authenticated:
-        show_login()
+        login_page()
     else:
-        show_main()
+        main_page()
 
 
 if __name__ == "__main__":

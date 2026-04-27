@@ -1,84 +1,102 @@
-"""Multi-format document parser"""
-import os
-from typing import List
-import PyPDF2
-import docx
-from pptx import Presentation
-import pandas as pd
-import csv
-from io import StringIO
+"""Wikipedia fallback search utility — cleaned"""
+import requests
+from typing import Dict, Any
 
 
-class FileParser:
-    """Parse various document formats and extract text"""
-    
-    def parse_file(self, file, file_ext: str) -> str:
-        """Parse file based on extension"""
-        if file_ext == 'pdf':
-            return self._parse_pdf(file)
-        elif file_ext == 'docx':
-            return self._parse_docx(file)
-        elif file_ext == 'pptx':
-            return self._parse_pptx(file)
-        elif file_ext == 'csv':
-            return self._parse_csv(file)
-        elif file_ext == 'xlsx' or file_ext == 'xls':
-            return self._parse_excel(file)
-        elif file_ext == 'txt' or file_ext == 'md':
-            return self._parse_text(file)
-        else:
-            raise ValueError(f"Unsupported file format: {file_ext}")
-    
-    def _parse_pdf(self, file) -> str:
-        """Extract text from PDF"""
-        text = ""
-        pdf_reader = PyPDF2.PdfReader(file)
-        for page in pdf_reader.pages:
-            text += page.extract_text()
-        return text
-    
-    def _parse_docx(self, file) -> str:
-        """Extract text from DOCX"""
-        doc = docx.Document(file)
-        text = "\n".join([paragraph.text for paragraph in doc.paragraphs])
-        return text
-    
-    def _parse_pptx(self, file) -> str:
-        """Extract text from PPTX"""
-        prs = Presentation(file)
-        text = []
-        for slide in prs.slides:
-            for shape in slide.shapes:
-                if hasattr(shape, "text"):
-                    text.append(shape.text)
-        return "\n".join(text)
-    
-    def _parse_csv(self, file) -> str:
-        """Extract text from CSV"""
-        content = file.read().decode('utf-8')
-        csv_reader = csv.reader(StringIO(content))
-        text = []
-        for row in csv_reader:
-            text.append(", ".join(row))
-        return "\n".join(text)
-    
-    def _parse_excel(self, file) -> str:
-        """Extract text from Excel"""
-        df = pd.read_excel(file)
-        return df.to_string()
-    
-    def _parse_text(self, file) -> str:
-        """Extract text from TXT/Markdown"""
-        return file.read().decode('utf-8')
-    
-    def chunk_text(self, text: str, chunk_size: int = 1000, overlap: int = 200) -> List[str]:
-        """Split text into overlapping chunks"""
-        words = text.split()
-        chunks = []
-        
-        for i in range(0, len(words), chunk_size - overlap):
-            chunk = " ".join(words[i:i + chunk_size])
-            if chunk:
-                chunks.append(chunk)
-        
-        return chunks
+class WikipediaSearch:
+    """Search Wikipedia as a fallback when documents don't contain the answer"""
+
+    BASE_URL = "https://en.wikipedia.org/w/api.php"
+    HEADERS = {"User-Agent": "AgenticRAG-Chatbot/2.0"}
+    TIMEOUT = 6
+
+    def search(self, query: str) -> Dict[str, Any]:
+        """
+        Search Wikipedia for `query`.
+
+        Returns:
+            dict with keys: success (bool), title, content, url  (on success)
+                            success (False), error (str)          (on failure)
+        """
+        try:
+            clean = self._clean_query(query)
+
+            # Step 1: find the best matching article title
+            search_resp = requests.get(
+                self.BASE_URL,
+                params={
+                    "action": "query",
+                    "format": "json",
+                    "list": "search",
+                    "srsearch": clean,
+                    "srlimit": 3,
+                },
+                headers=self.HEADERS,
+                timeout=self.TIMEOUT,
+            )
+
+            if search_resp.status_code != 200:
+                return {"success": False, "error": "Wikipedia search request failed"}
+
+            results = search_resp.json().get("query", {}).get("search", [])
+            if not results:
+                return {"success": False, "error": "No Wikipedia results found"}
+
+            page_title = results[0]["title"]
+
+            # Step 2: fetch a meaningful extract
+            content = self._get_page_extract(page_title)
+
+            return {
+                "success": True,
+                "title": page_title,
+                "content": content,
+                "url": f"https://en.wikipedia.org/wiki/{page_title.replace(' ', '_')}",
+            }
+
+        except requests.exceptions.Timeout:
+            return {"success": False, "error": "Wikipedia request timed out"}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+    def _clean_query(self, query: str) -> str:
+        """Strip common question-word prefixes so Wikipedia finds a better article"""
+        prefixes = [
+            "what is", "what are", "who is", "who are",
+            "where is", "where are", "when was", "when is",
+            "how to", "how does", "explain", "define",
+            "tell me about", "meaning of",
+        ]
+        clean = query.lower().strip().rstrip("?")
+        for prefix in prefixes:
+            if clean.startswith(prefix):
+                clean = clean[len(prefix):].strip()
+                break
+        return clean
+
+    def _get_page_extract(self, page_title: str) -> str:
+        """Fetch the intro extract for a Wikipedia page"""
+        try:
+            resp = requests.get(
+                self.BASE_URL,
+                params={
+                    "action": "query",
+                    "format": "json",
+                    "prop": "extracts",
+                    "exintro": True,
+                    "explaintext": True,
+                    "exchars": 1500,
+                    "titles": page_title,
+                },
+                headers=self.HEADERS,
+                timeout=self.TIMEOUT,
+            )
+            if resp.status_code == 200:
+                pages = resp.json().get("query", {}).get("pages", {})
+                for _, page_info in pages.items():
+                    extract = page_info.get("extract", "").strip()
+                    if extract:
+                        return extract
+            return "No content available from Wikipedia."
+        except Exception as e:
+            return f"Error fetching Wikipedia content: {e}"
